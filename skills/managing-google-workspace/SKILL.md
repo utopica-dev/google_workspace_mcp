@@ -104,6 +104,7 @@ For parameters: [references/gmail.md](references/gmail.md)
 | Create shortcut | `create_drive_file` (`shortcut_target_id`) |
 | Copy file | `copy_drive_file` |
 | Update file metadata | `update_drive_file` |
+| Change a line in a text file | `replace_text_in_drive_file` |
 | Share / set permissions | `set_drive_file_permissions` |
 | Manage access (add/remove) | `manage_drive_access` |
 | Check permissions | `get_drive_file_permissions` |

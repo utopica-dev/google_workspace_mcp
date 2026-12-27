@@ -8,6 +8,8 @@ name: Sincroniza con upstream (taylorwilsdon/google_workspace_mcp)
 #   2. fix(oauth21): set completo de scopes cuando el cliente no manda scope (commit 9134f70)
 #   3. get_events detallado muestra "Created:" y "Updated:" (gcalendar/calendar_helpers.py);
 #      lo usa el tablero de juego para contar la junta el dia en que se agendo.
+#   4. replace_text_in_drive_file (gdrive/text_replace_tools.py, importado al final de drive_tools.py):
+#      lo usa Atlas para corregir una linea de una nota larga sin reenviarla entera (Atlas R.165).
 # Railway
 # ya esta conectado a este repo/rama, asi que un push limpio a main dispara el
 # redeploy solo -- no hace falta nada mas para que el servidor se actualice.
@@ -122,6 +124,7 @@ jobs:
           test -f docker-entrypoint-utopica.sh || (echo "FALTA docker-entrypoint-utopica.sh -- abortando push" && exit 1)
           grep -q "WORKSPACE_MCP_CREDENTIALS_DIR" Dockerfile || (echo "Dockerfile perdio el parche del volumen -- abortando push" && exit 1)
           grep -q 'Created: {item.get(' gcalendar/calendar_helpers.py || (echo "calendar_helpers.py perdio el parche Created/Updated -- abortando push" && exit 1)
+          grep -q 'import gdrive.text_replace_tools' gdrive/drive_tools.py || (echo "drive_tools.py perdio el parche de reemplazo exacto -- abortando push" && exit 1)
 
       - name: Push a main (dispara el redeploy en Railway)
         if: steps.check.outputs.al_dia == 'false' && (steps.merge.outputs.merge_exit == '0' || steps.resolver.outputs.resuelto == 'true')
