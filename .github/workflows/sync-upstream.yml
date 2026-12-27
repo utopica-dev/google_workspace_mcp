@@ -17,8 +17,9 @@ name: Sincroniza con upstream (taylorwilsdon/google_workspace_mcp)
 # Filosofia (igual que el resto de la fabrica): silencio si todo sale bien,
 # aviso solo cuando hace falta una decision humana. Si el merge automatico
 # choca en algo que no sea uv.lock (el unico archivo que cambia en casi cada
-# commit de upstream y que se resuelve regenerandolo, nunca a mano), se aborta
-# y se abre un PR para revision.
+# commit de upstream y que se resuelve regenerandolo, nunca a mano), main no se
+# toca: .github/scripts/sync-conflicto.sh deja en una rama lo que entra limpio,
+# abre el PR en este repo y escribe en el resumen que archivos chocan.
 #
 # Aviso: por CORREO, no por chat. El job termina en rojo (exit 1) tanto si
 # hay un choque real que necesita revision como si algo mas truena -- eso es
@@ -130,17 +131,8 @@ jobs:
         if: steps.check.outputs.al_dia == 'false' && (steps.merge.outputs.merge_exit == '0' || steps.resolver.outputs.resuelto == 'true')
         run: git push origin main
 
-      - name: Abrir rama + PR cuando hay choque real, y marcar el job en rojo
+      - name: Choque real, traer lo que se pueda a una rama, avisar y marcar en rojo
         if: steps.check.outputs.al_dia == 'false' && steps.merge.outputs.merge_exit != '0' && steps.resolver.outputs.resuelto != 'true'
-        run: |
-          git fetch upstream main
-          rama="sync-upstream-$(date +%Y%m%d)"
-          git checkout -b "$rama" upstream/main
-          gh pr create \
-            --title "Sync upstream choca con un parche local (revisar a mano)" \
-            --body "El merge automatico de upstream/main choco fuera de uv.lock, en un archivo con parche local (ver la lista al inicio de .github/workflows/sync-upstream.yml). Reaplica el parche a mano antes de mergear." \
-            --base main --head "$rama"
-          echo "::error::sync-upstream necesita revision humana -- se abrio un PR. Marcando el job en rojo para que llegue la notificacion por correo."
-          exit 1
+        run: bash .github/scripts/sync-conflicto.sh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
