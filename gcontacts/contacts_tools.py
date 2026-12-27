@@ -15,14 +15,27 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from mcp.types import ToolAnnotations
 
+from auth.oauth_config import is_service_account_enabled
 from auth.service_decorator import require_google_service
 from core.server import server
-from core.utils import UserInputError, handle_http_errors, StringList
+from core.utils import (
+    JsonDict,
+    StringList,
+    UserInputError,
+    handle_http_errors,
+    hide_local_file_args,
+)
 from gcontacts.contacts_helpers import (
+    ALL_PERSON_FIELDS,
     DEFAULT_PERSON_FIELDS,
+    OTHER_CONTACT_FIELDS,
+    _combine_person_body,
     _contact_group_resource_name,
     _format_contact,
+    _format_raw,
     _list_contacts,
+    _manage_contact_photo,
+    _member_labels,
     _merge_emails,
     _merge_names,
     _merge_nicknames,
@@ -33,6 +46,8 @@ from gcontacts.contacts_helpers import (
     _merge_user_defined,
     _parse_birthday,
     _people_resource_name,
+    _raw_person_fields,
+    _search_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -529,30 +544,23 @@ def _build_person_body(
     return body
 
 
-async def _warmup_search_cache(service: Resource, user_google_email: str) -> None:
-    """
-    Warm up the People API search cache.
-
-    The People API requires an initial empty query to warm up the search cache
-    before searches will return results.
-
-    Args:
-        service: Authenticated People API service.
-        user_google_email: User's email for tracking.
-    """
+async def _warmup_search_cache(
+    service: Resource, user_google_email: str, source: str
+) -> None:
+    """Send the empty-query search the People API needs before a source's first search."""
     global _search_cache_warmed_up
 
-    if _search_cache_warmed_up.get(user_google_email):
+    cache_key = f"{source}:{user_google_email}"
+    if _search_cache_warmed_up.get(cache_key):
         return
 
     try:
         logger.debug(f"[contacts] Warming up search cache for {user_google_email}")
-        await asyncio.to_thread(
-            service.people()
-            .searchContacts(query="", readMask="names", pageSize=1)
-            .execute
+        request = _search_request(
+            service, source, query="", readMask="names", pageSize=1
         )
-        _search_cache_warmed_up[user_google_email] = True
+        await asyncio.to_thread(request.execute)
+        _search_cache_warmed_up[cache_key] = True
         logger.debug(f"[contacts] Search cache warmed up for {user_google_email}")
     except HttpError as e:
         # Warmup failure is non-fatal, search may still work
@@ -624,6 +632,7 @@ async def get_contact(
     service: Resource,
     user_google_email: str,
     contact_id: str,
+    raw: bool = False,
 ) -> str:
     """
     Get detailed information about a specific contact.
@@ -631,6 +640,7 @@ async def get_contact(
     Args:
         user_google_email (str): The user's Google email address. Required.
         contact_id (str): The contact ID (e.g., "c1234567890" or full resource name "people/c1234567890").
+        raw (bool): Return the People API person JSON with every field (phonetic names, events, external IDs, metadata and the rest) instead of the text summary. Its writable fields can be edited and passed back as manage_contact's person.
 
     Returns:
         str: Detailed contact information.
@@ -643,14 +653,19 @@ async def get_contact(
 
     person = await asyncio.to_thread(
         service.people()
-        .get(resourceName=resource_name, personFields=DETAILED_PERSON_FIELDS)
+        .get(
+            resourceName=resource_name,
+            personFields=ALL_PERSON_FIELDS if raw else DETAILED_PERSON_FIELDS,
+        )
         .execute
     )
 
+    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
+    if raw:
+        return _format_raw(person)
+
     response = f"Contact Details for {user_google_email}:\n\n"
     response += _format_contact(person, detailed=True)
-
-    logger.info(f"Retrieved contact {resource_name} for {user_google_email}")
     return response
 
 
@@ -670,6 +685,7 @@ async def search_contacts(
     user_google_email: str,
     query: str,
     page_size: int = 30,
+    source: Literal["saved", "other"] = "saved",
 ) -> str:
     """
     Search contacts by name, email, phone number, or other fields.
@@ -678,6 +694,7 @@ async def search_contacts(
         user_google_email (str): The user's Google email address. Required.
         query (str): Search query string (searches names, emails, phone numbers).
         page_size (int): Maximum number of results to return (default: 30, max: 30).
+        source (str): "saved" (default) or "other" for people you've emailed but never saved (Gmail's "Other contacts").
 
     Returns:
         str: Matching contacts with their basic information.
@@ -690,24 +707,29 @@ async def search_contacts(
     if page_size < 1:
         raise UserInputError("page_size must be >= 1")
     page_size = min(page_size, 30)
+    if source == "other" and is_service_account_enabled():
+        raise UserInputError(
+            "source='other' is not available in service-account mode; "
+            "it needs user OAuth with the contacts.other.readonly scope."
+        )
 
     # Warm up the search cache if needed
-    await _warmup_search_cache(service, user_google_email)
+    await _warmup_search_cache(service, user_google_email, source)
 
-    result = await asyncio.to_thread(
-        service.people()
-        .searchContacts(
-            query=query,
-            readMask=DEFAULT_PERSON_FIELDS,
-            pageSize=page_size,
-        )
-        .execute
+    request = _search_request(
+        service,
+        source,
+        query=query,
+        readMask=OTHER_CONTACT_FIELDS if source == "other" else DEFAULT_PERSON_FIELDS,
+        pageSize=page_size,
     )
+    result = await asyncio.to_thread(request.execute)
 
     results = result.get("results", [])
 
     if not results:
-        return f"No contacts found matching '{query}' for {user_google_email}."
+        label = "other contacts" if source == "other" else "contacts"
+        return f"No {label} found matching '{query}' for {user_google_email}."
 
     response = f"Search Results for '{query}' ({len(results)} found):\n\n"
 
@@ -728,12 +750,13 @@ async def search_contacts(
         openWorldHint=True,
     ),
 )
+@hide_local_file_args("file_path")
 @require_google_service("people", "contacts")
 @handle_http_errors("manage_contact", service_type="people")
 async def manage_contact(
     service: Resource,
     user_google_email: str,
-    action: Literal["create", "update", "delete"],
+    action: Literal["create", "update", "delete", "set_photo", "delete_photo"],
     contact_id: Optional[str] = None,
     given_name: Optional[str] = None,
     family_name: Optional[str] = None,
@@ -748,6 +771,7 @@ async def manage_contact(
     notes: Optional[str] = None,
     address: Optional[str] = None,
     birthday: Optional[str] = None,
+    person: Optional[JsonDict] = None,
     # Merge modes for update action
     phones_mode: Literal["merge", "replace", "remove"] = "merge",
     emails_mode: Literal["merge", "replace", "remove"] = "merge",
@@ -761,15 +785,17 @@ async def manage_contact(
     email: Optional[str] = None,
     organization: Optional[str] = None,
     job_title: Optional[str] = None,
+    photo_base64: Optional[str] = None,
+    file_path: Optional[str] = None,
 ) -> str:
     """
-    Create, update, or delete a contact. Consolidated tool replacing create_contact,
-    update_contact, and delete_contact.
+    Create, update, or delete a contact, or set/remove its photo.
+    Photo actions modify only the photo, not the contact's other fields.
 
     Args:
         user_google_email (str): The user's Google email address. Required.
-        action (str): The action to perform: "create", "update", or "delete".
-        contact_id (Optional[str]): The contact ID. Required for "update" and "delete" actions.
+        action (str): The action to perform: "create", "update", "delete", "set_photo", or "delete_photo".
+        contact_id (Optional[str]): The contact ID. Required for all actions except "create".
         given_name (Optional[str]): First name (for create/update).
         family_name (Optional[str]): Last name (for create/update).
         phones (Optional[List[Dict]]): List of phone dicts {number, type?}.
@@ -791,6 +817,12 @@ async def manage_contact(
         notes (Optional[str]): Additional notes (for create/update).
         address (Optional[str]): Street address, replacing any existing addresses. "" clears them (for create/update).
         birthday (Optional[str]): Birthday as 'YYYY-MM-DD', 'MM-DD' (no year), or 'clear'/'' to remove.
+        person (Optional[Dict]): Writable People API person fields, in the shape get_contact(raw=True) returns:
+            names (with phonetic parts), events, externalIds, imClients, genders, locations and the rest.
+            Read-only fields such as photos are rejected, as is memberships (use manage_contact_group);
+            resourceName, etag and metadata are ignored. Each field given replaces that field whole, e.g.
+            {"names": [{"givenName": "Dana", "phoneticGivenName": "DAH-na"}]}; [] clears it. A field can't also
+            be set through a named parameter. When given, the result is the raw person JSON.
         phones_mode (str): How to update phones on "update": "merge" (default), "replace", or "remove".
             merge = read-modify-write with dedup by canonicalForm/normalized value.
             replace = overwrite all phones with provided list.
@@ -807,15 +839,22 @@ async def manage_contact(
         email (Optional[str]): [DEPRECATED] Email address. Use emails=[{"address":..., "type":"other"}].
         organization (Optional[str]): [DEPRECATED] Company name. Use organizations=[{"name":...}].
         job_title (Optional[str]): [DEPRECATED] Job title. Use organizations=[{"title":...}].
+        photo_base64 (Optional[str]): Raw Base64 JPEG or PNG bytes for "set_photo", without a data URL prefix. Maximum 5 MiB decoded.
+        file_path (Optional[str]): Server-side JPEG or PNG path for "set_photo", instead of photo_base64. Must be under ALLOWED_FILE_DIRS. Maximum 5 MiB.
 
     Returns:
         str: Result of the action performed.
     """
     action = action.lower().strip()
-    if action not in ("create", "update", "delete"):
+    if action not in ("create", "update", "delete", "set_photo", "delete_photo"):
         raise UserInputError(
-            f"Invalid action '{action}'. Must be 'create', 'update', or 'delete'."
+            f"Invalid action '{action}'. Must be 'create', 'update', 'delete', 'set_photo', or 'delete_photo'."
         )
+
+    photo_base64 = photo_base64 or None
+    file_path = file_path or None
+    if action != "set_photo" and (photo_base64 is not None or file_path is not None):
+        raise UserInputError("Photo inputs are only supported with action='set_photo'.")
 
     for mode_name, mode_val in [
         ("phones_mode", phones_mode),
@@ -834,6 +873,10 @@ async def manage_contact(
     logger.info(
         f"[manage_contact] Invoked. Action: '{action}', Email: '{user_google_email}'"
     )
+
+    raw = person is not None
+    raw_fields = _raw_person_fields(person)
+    result_fields = ALL_PERSON_FIELDS if raw else DETAILED_PERSON_FIELDS
 
     if action == "create":
         body = _build_person_body(
@@ -854,6 +897,7 @@ async def manage_contact(
             organization=organization,
             job_title=job_title,
         )
+        body = _combine_person_body(body, raw_fields)
 
         if not body:
             raise UserInputError(
@@ -862,24 +906,56 @@ async def manage_contact(
 
         result = await asyncio.to_thread(
             service.people()
-            .createContact(body=body, personFields=DETAILED_PERSON_FIELDS)
+            .createContact(body=body, personFields=result_fields)
             .execute
         )
 
-        response = f"Contact Created for {user_google_email}:\n\n"
-        response += _format_contact(result, detailed=True)
-
         created_id = result.get("resourceName", "").replace("people/", "")
         logger.info(f"Created contact {created_id} for {user_google_email}")
+        if raw:
+            return _format_raw(result)
+
+        response = f"Contact Created for {user_google_email}:\n\n"
+        response += _format_contact(result, detailed=True)
         return response
 
-    # update and delete both require contact_id
     if not contact_id:
         raise UserInputError(f"contact_id is required for '{action}' action.")
 
     resource_name = _people_resource_name(contact_id)
 
+    if action in ("set_photo", "delete_photo"):
+        return await _manage_contact_photo(
+            service, user_google_email, resource_name, action, photo_base64, file_path
+        )
+
     if action == "update":
+        # Build body from provided params (returns new values only)
+        new_body = _build_person_body(
+            given_name=given_name,
+            family_name=family_name,
+            phones=phones,
+            emails=emails,
+            organizations=organizations,
+            nicknames=nicknames,
+            urls=urls,
+            user_defined=user_defined,
+            relations=relations,
+            notes=notes,
+            address=address,
+            birthday=birthday,
+            phone=phone,
+            email=email,
+            organization=organization,
+            job_title=job_title,
+        )
+        body = _combine_person_body(new_body, raw_fields)
+
+        if not body:
+            raise UserInputError(
+                "At least one field (name, email, phone, etc.) must be provided."
+            )
+
         # Retry loop for etag conflicts (412 Precondition Failed)
         max_retries = 3
         for attempt in range(max_retries):
@@ -894,34 +970,9 @@ async def manage_contact(
             if not etag:
                 raise Exception("Unable to get contact etag for update.")
 
-            # Build body from provided params (returns new values only)
-            new_body = _build_person_body(
-                given_name=given_name,
-                family_name=family_name,
-                phones=phones,
-                emails=emails,
-                organizations=organizations,
-                nicknames=nicknames,
-                urls=urls,
-                user_defined=user_defined,
-                relations=relations,
-                notes=notes,
-                address=address,
-                birthday=birthday,
-                phone=phone,
-                email=email,
-                organization=organization,
-                job_title=job_title,
-            )
-
-            if not new_body:
-                raise UserInputError(
-                    "At least one field (name, email, phone, etc.) must be provided."
-                )
+            merged_body = dict(body)
 
             # Apply merge modes for array fields
-            merged_body: Dict[str, Any] = dict(new_body)
-
             if "names" in new_body:
                 merged_body["names"] = _merge_names(
                     current.get("names", []), new_body["names"]
@@ -1001,6 +1052,9 @@ async def manage_contact(
                 update_person_fields.append("addresses")
             if "birthdays" in merged_body:
                 update_person_fields.append("birthdays")
+            update_person_fields.extend(
+                key for key in raw_fields if key not in update_person_fields
+            )
 
             try:
                 result = await asyncio.to_thread(
@@ -1009,15 +1063,17 @@ async def manage_contact(
                         resourceName=resource_name,
                         body=merged_body,
                         updatePersonFields=",".join(update_person_fields),
-                        personFields=DETAILED_PERSON_FIELDS,
+                        personFields=result_fields,
                     )
                     .execute
                 )
 
+                logger.info(f"Updated contact {resource_name} for {user_google_email}")
+                if raw:
+                    return _format_raw(result)
+
                 response = f"Contact Updated for {user_google_email}:\n\n"
                 response += _format_contact(result, detailed=True)
-
-                logger.info(f"Updated contact {resource_name} for {user_google_email}")
                 return response
 
             except HttpError as e:
@@ -1140,7 +1196,7 @@ async def get_contact_group(
         max_members (int): Maximum number of members to return (default: 100, max: 1000).
 
     Returns:
-        str: Contact group details including members.
+        str: Contact group details including each member's ID, name and email.
     """
     resource_name = _contact_group_resource_name(group_id)
 
@@ -1174,10 +1230,14 @@ async def get_contact_group(
     response += f"Total Members: {member_count}\n"
 
     if member_resource_names:
+        labels = await _member_labels(service, member_resource_names)
         response += f"\nMembers ({len(member_resource_names)} shown):\n"
         for member in member_resource_names:
             contact_id = member.replace("people/", "")
-            response += f"  - {contact_id}\n"
+            label = labels.get(member)
+            response += (
+                f"  - {contact_id}: {label}\n" if label else f"  - {contact_id}\n"
+            )
 
     logger.info(f"Retrieved contact group {resource_name} for {user_google_email}")
     return response
@@ -1635,16 +1695,21 @@ async def manage_contact_group(
         .execute
     )
 
-    not_found = result.get("notFoundResourceNames", [])
-    cannot_remove = result.get("canNotRemoveLastContactGroupResourceNames", [])
+    not_found = result.get("notFoundResourceNames") or []
+    cannot_remove = result.get("canNotRemoveLastContactGroupResourceNames") or []
 
     response = f"Contact Group Members Modified for {user_google_email}:\n\n"
     response += f"Group: {group_id}\n"
 
+    skipped = set(not_found)
     if add_contact_ids:
-        response += f"Added: {len(add_contact_ids)} contacts\n"
+        added = set(modify_body["resourceNamesToAdd"]) - skipped
+        response += f"Added: {len(added)} contacts\n"
     if remove_contact_ids:
-        response += f"Removed: {len(remove_contact_ids)} contacts\n"
+        removed = (
+            set(modify_body["resourceNamesToRemove"]) - skipped - set(cannot_remove)
+        )
+        response += f"Removed: {len(removed)} contacts\n"
 
     if not_found:
         response += f"\nNot found: {', '.join(not_found)}\n"

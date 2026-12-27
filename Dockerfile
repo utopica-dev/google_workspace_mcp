@@ -3,12 +3,16 @@ FROM python:3.13-slim
 WORKDIR /app
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv for faster dependency management
-RUN pip install --no-cache-dir uv
+# Copy standalone uv binary instead of bootstrapping via system pip,
+# and remove unused system pip to avoid retaining vendored CVEs in the base image.
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /usr/local/bin/uv
+RUN python -m pip uninstall -y pip && rm -rf /usr/local/lib/python*/site-packages/pip* /usr/local/bin/pip*
 
 COPY . .
 
@@ -46,6 +50,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 # Set environment variables for Python startup args
 ENV TOOL_TIER=""
 ENV TOOLS=""
+
+# Return freed blocks of 128 KiB and larger to the OS; glibc otherwise raises
+# this threshold at runtime and keeps them, so resident memory only grows.
+ENV MALLOC_MMAP_THRESHOLD_=131072
 
 COPY docker-entrypoint-utopica.sh /docker-entrypoint-utopica.sh
 RUN chmod +x /docker-entrypoint-utopica.sh
