@@ -3088,3 +3088,7 @@ async def set_drive_file_permissions(
     output_parts.extend(["", f"View link: {file_metadata.get('webViewLink', 'N/A')}"])
 
     return "\n".join(output_parts)
+
+
+# Utopica local patch: registers replace_text_in_drive_file (see that module).
+import gdrive.text_replace_tools  # noqa: E402,F401

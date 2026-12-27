@@ -5,7 +5,7 @@ MCP tools for Google Drive file management, search, content retrieval, and permi
 ## Contents
 - Search & Browse: search_drive_files, list_drive_items
 - Content & Download: get_drive_file_content, get_drive_file_download_url
-- Create & Modify: create_drive_file, create_drive_folder, copy_drive_file, update_drive_file
+- Create & Modify: create_drive_file, create_drive_folder, copy_drive_file, update_drive_file, replace_text_in_drive_file
 - Permissions & Sharing: set_drive_file_permissions, manage_drive_access, get_drive_file_permissions, get_drive_shareable_link, check_drive_file_public_access
 - Import: import_to_google_doc, import_to_google_sheets, import_to_google_slides
 - Tips
@@ -164,6 +164,17 @@ Update file metadata and properties, and/or replace or extend file content in pl
 Provide at most one content source (`content`, `file_path`, `file_url`). Native Docs/Sheets/Slides are re-converted from the source format; other files are written back as-is. For native Google Docs prefer `modify_doc_text`, `insert_doc_elements`, or `find_and_replace_doc` over a full rewrite. On a shortcut, metadata changes apply to the shortcut and content follows to the target, so do not combine both in one call. Where local file access is disabled, `file_path` is replaced by `return_upload_url` (returns a resumable-upload URL to PUT bytes to; `replace` mode only).
 
 Move a file between folders by setting both `add_parents` and `remove_parents`.
+
+### replace_text_in_drive_file
+Replace exact pieces of text inside a UTF-8 text file (.md, .txt, .json) without sending the whole file.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| file_id | string | yes | | File ID to change |
+| replacements | array | yes | | Objects with `old_text` and `new_text`, applied in order |
+
+Every `old_text` must occur exactly once; otherwise nothing is written. For native Google Docs use `find_and_replace_doc`.
 
 ---
 
