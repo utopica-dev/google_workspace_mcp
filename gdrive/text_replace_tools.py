@@ -44,10 +44,12 @@ def apply_replacements(text: str, replacements: List[TextReplacement]) -> str:
     for number, item in enumerate(replacements, start=1):
         if not item.old_text:
             raise ValueError(f"Replacement {number}: old_text is empty.")
-        found = text.count(item.old_text)
-        if found != 1:
+        first = text.find(item.old_text)
+        # find/rfind instead of count(), which misses overlapping matches.
+        if first == -1 or first != text.rfind(item.old_text):
+            found = "does not occur" if first == -1 else "occurs more than once"
             raise ValueError(
-                f"Replacement {number}: old_text occurs {found} times, not once. "
+                f"Replacement {number}: old_text {found}. "
                 "Nothing was written. Copy the text exactly, with enough around it "
                 "to make it unique."
             )

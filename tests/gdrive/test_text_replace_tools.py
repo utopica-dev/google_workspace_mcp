@@ -130,3 +130,9 @@ def test_replacements_apply_in_order():
         TextReplacement(old_text="b", new_text="c"),
     ]
     assert apply_replacements("a", pairs) == "c"
+
+
+@pytest.mark.parametrize("text,old", [("aaa", "aa"), ("- x\n\n\n- y", "\n\n")])
+def test_overlapping_matches_are_not_a_single_match(text, old):
+    with pytest.raises(ValueError, match="more than once"):
+        apply_replacements(text, [TextReplacement(old_text=old, new_text="Z")])
