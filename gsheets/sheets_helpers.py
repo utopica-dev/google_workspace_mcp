@@ -6,13 +6,16 @@ conditional formatting helpers.
 """
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import math
 import re
+from pathlib import Path
 from typing import Any, List, Optional, Union
 
-from core.utils import UserInputError
+from core.utils import NotARegularFileError, UserInputError, open_validated_file
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,7 @@ A1_PART_REGEX = re.compile(r"^([A-Za-z]*)(\d*)$")
 SHEET_TITLE_SAFE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 COLUMN_LETTER_REGEX = re.compile(r"^[A-Za-z]+$")
 QUOTED_SHEET_ONLY_REGEX = re.compile(r"^'(?:[^']|'')+'$")
+QUOTED_SHEET_PREFIX_REGEX = re.compile(r"'((?:[^']|'')*)'!")
 MERGE_TYPES = ("MERGE_ALL", "MERGE_COLUMNS", "MERGE_ROWS")
 PASTE_TYPES = (
     "PASTE_NORMAL",
@@ -79,7 +83,8 @@ def _split_sheet_and_range(range_name: str) -> tuple[Optional[str], str]:
         return None, range_name
 
     if range_name.startswith("'"):
-        closing = range_name.find("'!")
+        match = QUOTED_SHEET_PREFIX_REGEX.match(range_name)
+        closing = match.end(1) if match else range_name.find("'!")
         if closing != -1:
             sheet_name = range_name[1:closing].replace("''", "'")
             a1_range = range_name[closing + 2 :]
@@ -224,6 +229,11 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
 
     start_col, start_row = _parse_a1_part(start)
     end_col, end_row = _parse_a1_part(end)
+
+    if start_row is not None and end_row is not None and start_row > end_row:
+        start_row, end_row = end_row, start_row
+    if start_col is not None and end_col is not None and start_col > end_col:
+        start_col, end_col = end_col, start_col
 
     grid_range = {"sheetId": sheet_id}
     if start_row is not None:
@@ -930,7 +940,9 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     sheet_id = grid_range.get("sheetId")
     if sheet_id is None and 0 in sheet_titles:
         sheet_id = 0
-    sheet_title = sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    sheet_title = _quote_sheet_title_for_a1(
+        sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    )
 
     start_row = grid_range.get("startRowIndex")
     end_row = grid_range.get("endRowIndex")
@@ -940,6 +952,11 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     # If nothing is specified, treat as the whole sheet.
     if start_row is None and end_row is None and start_col is None and end_col is None:
         return sheet_title
+
+    if end_row is not None and start_row is None:
+        start_row = 0
+    if end_col is not None and start_col is None:
+        start_col = 0
 
     def row_label(idx: Optional[int]) -> str:
         return str(idx + 1) if idx is not None else ""
@@ -961,14 +978,10 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
             if start_label == end_label and is_single_cell
             else f"{start_label}:{end_label}"
         )
-    elif start_label:
-        range_ref = start_label
-    elif end_label:
-        range_ref = end_label
     else:
-        range_ref = ""
+        range_ref = start_label
 
-    return f"{sheet_title}!{range_ref}" if range_ref else sheet_title
+    return f"{sheet_title}!{range_ref}"
 
 
 def _summarize_conditional_rule(
@@ -1162,6 +1175,35 @@ async def _copy_paste_range(
         .execute
     )
     return normalized
+
+
+DELIMITED_FILE_DELIMITERS = {".csv": ",", ".tsv": "\t"}
+
+
+def _read_delimited_file_values(file_path: str) -> List[List[str]]:
+    """Read a local .csv or .tsv file into rows of cell strings."""
+    try:
+        binary = open_validated_file(file_path)
+    except NotARegularFileError as exc:
+        raise UserInputError(f"file_path is not a file: {file_path}") from exc
+    with io.TextIOWrapper(binary, encoding="utf-8-sig", newline="") as handle:
+        delimiter = DELIMITED_FILE_DELIMITERS.get(Path(handle.name).suffix.lower())
+        if delimiter is None:
+            raise UserInputError(
+                "file_path must be a .csv or .tsv file; convert other formats with "
+                "import_to_google_sheets."
+            )
+        try:
+            rows = list(csv.reader(handle, delimiter=delimiter, strict=True))
+        except UnicodeDecodeError as exc:
+            raise UserInputError(f"file_path must be UTF-8 text: {exc}") from exc
+        except csv.Error as exc:
+            raise UserInputError(
+                f"Could not parse file_path as delimited text: {exc}"
+            ) from exc
+    if not any(rows):
+        raise UserInputError(f"file_path has no rows to write: {file_path}")
+    return rows
 
 
 async def _copy_sheet_to_spreadsheet(
@@ -2201,3 +2243,31 @@ async def _insert_cell_comment(
             f"Sheets API did not return a comment ID for {cell}; check list_spreadsheet_comments before retrying."
         )
     return comment_id
+
+
+async def _write_values(
+    service: Any,
+    spreadsheet_id: str,
+    range_name: str,
+    values: List[List[Any]],
+    value_input_option: str,
+    append: bool,
+) -> dict[str, Any]:
+    """Overwrite range_name with values, or append them after its data; return the update summary."""
+    # NOTE: This increases response payload/shape by including `updatedData`, but lets
+    # us detect Sheets error tokens (e.g. "#VALUE!", "#REF!") without an extra read.
+    request = {
+        "spreadsheetId": spreadsheet_id,
+        "range": range_name,
+        "valueInputOption": value_input_option,
+        "includeValuesInResponse": True,
+        "responseValueRenderOption": "FORMATTED_VALUE",
+        "body": {"values": values},
+    }
+    values_api = service.spreadsheets().values()
+    if not append:
+        return await asyncio.to_thread(values_api.update(**request).execute)
+    response = await asyncio.to_thread(
+        values_api.append(insertDataOption="INSERT_ROWS", **request).execute
+    )
+    return response.get("updates", {})

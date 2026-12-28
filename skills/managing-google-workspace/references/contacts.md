@@ -19,6 +19,7 @@ Search contacts by name, email, phone number, or other fields.
 | query | string | yes | | Searches names, emails, phone numbers |
 | user_google_email | string | yes | | |
 | page_size | integer | no | 30 | Max 30 |
+| source | string | no | saved | `saved` or `other` (people you've emailed but never saved; needs the contacts.other.readonly scope, user OAuth only, not available in service-account mode) |
 
 ### list_contacts
 List contacts for the authenticated user.
@@ -43,17 +44,18 @@ Get detailed information about a specific contact.
 |-----------|------|----------|---------|-------|
 | contact_id | string | yes | | e.g. `c1234567890` or `people/c1234567890` |
 | user_google_email | string | yes | | |
+| raw | boolean | no | false | Return the People API person JSON with every field (phonetic names, events, external IDs, metadata, ...) |
 
 ### manage_contact
-Create, update, or delete a contact. `create` and `update` need at least one field.
+Create, update, or delete a contact, or set/remove its photo. `create` and `update` need at least one field.
 
 On `update`, each list field has a `*_mode` companion that controls how the list combines with what the contact already has: `merge` (default) adds new entries and skips duplicates, `replace` overwrites the whole list, and `remove` deletes the entries that match the ones you pass. Modes are ignored on `create`.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
-| action | string | yes | | `create`, `update`, or `delete` |
+| action | string | yes | | `create`, `update`, `delete`, `set_photo`, or `delete_photo` |
 | user_google_email | string | yes | | |
-| contact_id | string | conditional | | Required for `update` and `delete`. `c123` or `people/c123` |
+| contact_id | string | conditional | | Required for all actions except `create`. `c123` or `people/c123` |
 | given_name | string | no | | First name |
 | family_name | string | no | | Last name |
 | phones | array | no | | `[{number, type?}]`. Types include `mobile`, `work`, `home`, `main`, `workMobile`, `other`; use `internal` for PBX short numbers |
@@ -66,6 +68,7 @@ On `update`, each list field has a `*_mode` companion that controls how the list
 | notes | string | no | | Free-text notes. `""` clears them |
 | address | string | no | | Street address; replaces existing addresses. `""` clears them |
 | birthday | string | no | | `YYYY-MM-DD`, `MM-DD` (no year), or `clear`/`""` to remove |
+| person | object | no | | Writable People API person fields, in the shape `get_contact(raw=true)` returns. Read-only fields such as `photos` are rejected, as is `memberships` (use `manage_contact_group`); `resourceName`, `etag` and `metadata` are ignored. Each field given replaces that field whole; `[]` clears it. Can't overlap a named parameter. The result is then the raw person JSON |
 | phones_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | emails_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
 | organizations_mode | string | no | merge | `merge`, `replace`, or `remove` (`update` only) |
@@ -77,6 +80,10 @@ On `update`, each list field has a `*_mode` companion that controls how the list
 | phone | string | no | | Deprecated, use `phones`. Ignored when `phones` is set |
 | organization | string | no | | Deprecated, use `organizations`. Ignored when `organizations` is set |
 | job_title | string | no | | Deprecated, use `organizations`. Ignored when `organizations` is set |
+| photo_base64 | string | conditional | | `set_photo` only: raw Base64 JPEG or PNG bytes, no data URL prefix. Maximum 5 MiB decoded |
+| file_path | string | conditional | | `set_photo` only: JPEG or PNG path on the MCP server, under `ALLOWED_FILE_DIRS`. Maximum 5 MiB. Local file access only |
+
+`set_photo` takes exactly one of `photo_base64` or `file_path` and returns the new photo URL. `delete_photo` removes only the photo; `delete` removes the whole contact.
 
 ### manage_contacts_batch
 Batch create, update, or delete up to 200 contacts. A batch `update` writes one field per call and replaces that field outright (no `*_mode` merging); only `names` keeps the name parts you leave out.
@@ -104,7 +111,7 @@ List contact groups (labels).
 | page_token | any | no | | Pagination token |
 
 ### get_contact_group
-Get details of a specific contact group including its members.
+Get details of a specific contact group including each member's ID, name and email.
 
 | Parameter | Type | Required | Default | Notes |
 |-----------|------|----------|---------|-------|
@@ -132,5 +139,7 @@ Create, update, delete a contact group, or modify its members.
 **Avoid duplicates**: Use `search_contacts` to check whether a contact already exists before creating a new one. Search matches on name, email, and phone number.
 
 **Batch organisation**: Use contact groups to organise contacts into categories. Create a group with `manage_contact_group`, then add contacts to it with the `modify_members` action.
+
+**Fields without a named parameter**: Read the contact with `get_contact(raw=true)`, edit the fields you need (phonetic names inside `names`, `events`, `externalIds`, `imClients`, ...) and send them back in `manage_contact`'s `person`. Send each changed field whole, since it replaces what the contact has. When changing name parts, drop `displayName` and `unstructuredName` from the entry so Google rebuilds them.
 
 **Extra context**: The `notes` field on a contact is a free-text area useful for storing context that does not fit into structured fields (e.g. how you met, preferred contact method).
