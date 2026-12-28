@@ -47,6 +47,7 @@ from auth.oauth_responses import (
     create_server_error_response,
 )
 from auth.scopes import PROTOCOL_AUTH_SCOPES, SCOPES, get_current_scopes  # noqa
+from auth.scopes_autorizados import solo_autorizados
 from core.config import (
     USER_GOOGLE_EMAIL,
     get_transport_mode,
@@ -727,7 +728,8 @@ def configure_server_for_http():
             from cryptography.fernet import Fernet
             from fastmcp.server.auth.jwt_issuer import derive_jwt_key
 
-            provider_valid_scopes: List[str] = sorted(get_current_scopes())
+            # Utopica: un permiso nuevo de upstream no se exige hasta autorizarlo.
+            provider_valid_scopes: List[str] = solo_autorizados(get_current_scopes())
             provider_required_scopes: List[str] = sorted(PROTOCOL_AUTH_SCOPES)
 
             client_storage = None
